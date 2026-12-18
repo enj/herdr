@@ -90,6 +90,19 @@ impl ClientRenderState {
         )
     }
 
+    pub(crate) fn needs_repaint(&self) -> bool {
+        match self {
+            Self::Semantic {
+                last_surface,
+                recompute_pending,
+                ..
+            } => last_surface.is_none() || *recompute_pending,
+            Self::TerminalAnsi {
+                repaint_pending, ..
+            } => *repaint_pending,
+        }
+    }
+
     pub(crate) fn reset_baseline(&mut self) {
         match self {
             Self::Semantic { last_surface, .. } => *last_surface = None,
@@ -579,13 +592,35 @@ pub(crate) fn render_terminal_virtual(
     runtime: &crate::terminal::TerminalRuntime,
     area: Rect,
 ) -> (ratatui::buffer::Buffer, Option<CursorState>) {
+    render_terminal_virtual_inner(runtime, area, true)
+}
+
+/// Renders one server-owned terminal directly without clearing Ghostty's shared
+/// dirty-row flags, so retained `ClientShell` surfaces still see any rows written
+/// between their incremental patch pass and a direct-client render.
+pub(crate) fn render_terminal_virtual_preserving_dirty(
+    runtime: &crate::terminal::TerminalRuntime,
+    area: Rect,
+) -> (ratatui::buffer::Buffer, Option<CursorState>) {
+    render_terminal_virtual_inner(runtime, area, false)
+}
+
+fn render_terminal_virtual_inner(
+    runtime: &crate::terminal::TerminalRuntime,
+    area: Rect,
+    clear_dirty: bool,
+) -> (ratatui::buffer::Buffer, Option<CursorState>) {
     let suppress_cursor = runtime.synchronized_output_active();
     let backend = CursorTrackingBackend::new(area.width, area.height);
     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
 
     terminal
         .draw(|frame| {
-            runtime.render(frame, area, true);
+            if clear_dirty {
+                runtime.render(frame, area, true);
+            } else {
+                runtime.render_preserving_dirty(frame, area, true);
+            }
         })
         .expect("render to TestBackend should never fail");
 

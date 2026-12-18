@@ -548,6 +548,11 @@ impl PaneTerminal {
         self.ghostty.render(frame, area, show_cursor);
     }
 
+    pub(crate) fn render_preserving_dirty(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        self.ghostty
+            .render_preserving_dirty(frame, area, show_cursor);
+    }
+
     pub fn collect_dirty_patch(
         &self,
         area_width: u16,
@@ -2355,6 +2360,14 @@ impl GhosttyPaneTerminal {
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        self.render_inner(frame, area, show_cursor, true);
+    }
+
+    pub(crate) fn render_preserving_dirty(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        self.render_inner(frame, area, show_cursor, false);
+    }
+
+    fn render_inner(&self, frame: &mut Frame, area: Rect, show_cursor: bool, clear_dirty: bool) {
         let Ok(mut core) = self.core.lock() else {
             return;
         };
@@ -2459,7 +2472,9 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        ghostty_clear_render_dirty(render_state, area.height);
+        if clear_dirty {
+            ghostty_clear_render_dirty(render_state, area.height);
+        }
 
         let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
         if show_cursor {
