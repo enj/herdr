@@ -60,6 +60,18 @@ pub(crate) enum DeferredRender {
     Full,
 }
 
+/// Stable snapshot key for a direct terminal stream (`TerminalAttach` / `TerminalObserve`).
+/// When every field matches the last streamed frame and no repaint/deferred recovery is pending,
+/// `render_terminal_virtual` can be skipped without re-reading Ghostty cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectTerminalViewKey {
+    pub(crate) runtime_generation: u64,
+    pub(crate) content_seq: u64,
+    pub(crate) view_seq: u64,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClientShellLocation {
     pub(crate) focused_workspace_id: Option<String>,
@@ -141,6 +153,8 @@ pub(crate) struct ClientConnection {
     pub(crate) last_activity: u64,
     /// Render baseline for the negotiated client encoding.
     pub(crate) render_state: ClientRenderState,
+    /// Last view key streamed to a direct terminal client (`TerminalAttach` / `TerminalObserve`).
+    pub(crate) last_direct_view_key: Option<DirectTerminalViewKey>,
     /// Image assets already included in the selected ClientShell scene.
     pub(crate) shell_graphics_delivery: crate::kitty_graphics::surface::DeliveryCache,
     /// Passive eligibility for audited local Kitty regular-file graphics.
@@ -229,6 +243,7 @@ impl ClientConnection {
             cell_size,
             last_activity,
             render_state: ClientRenderState::new(render_encoding),
+            last_direct_view_key: None,
             shell_graphics_delivery: crate::kitty_graphics::surface::DeliveryCache::default(),
             direct_graphics: false,
             pixel_mouse: false,
@@ -261,10 +276,12 @@ impl ClientConnection {
 
     pub(crate) fn request_repaint(&mut self) {
         self.render_state.request_repaint();
+        self.last_direct_view_key = None;
     }
 
     pub(crate) fn request_recompute(&mut self) {
         self.render_state.request_recompute();
+        self.last_direct_view_key = None;
     }
 
     pub(crate) fn track_shell_input(
@@ -456,6 +473,7 @@ impl ClientConnection {
 
     pub(crate) fn defer_full_render(&mut self) {
         self.render_pending = true;
+        self.last_direct_view_key = None;
     }
 
     pub(crate) fn take_deferred_render(&mut self) -> DeferredRender {

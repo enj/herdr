@@ -8333,3 +8333,320 @@ fn no_handle_internal_event_bypass_in_module() {
         bypass_lines.join("\n  ")
     );
 }
+
+#[test]
+fn direct_terminal_view_key_skips_unchanged_and_invalidates_on_changes() {
+    with_terminal_session_test_server(|server, terminal_id, target, _| {
+        let (writer, _control_rx, render_rx) = test_client_writer();
+        assert!(!server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 41,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            writer,
+        }));
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 41,
+                target: target.clone(),
+                takeover: false,
+            })
+        );
+
+        // Initial render streams one frame and commits the view key.
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        let first_key = server
+            .clients
+            .get(&41)
+            .expect("client")
+            .last_direct_view_key
+            .expect("committed direct view key");
+
+        // Second render with no terminal change skips rendering completely.
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_err());
+        assert_eq!(
+            server.clients.get(&41).unwrap().last_direct_view_key,
+            Some(first_key)
+        );
+
+        // Content write invalidates key and emits a fresh frame.
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"hello world\r\n");
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        let after_content = server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .expect("updated view key");
+        assert_ne!(after_content.content_seq, first_key.content_seq);
+
+        // Scrollback change bumps view_seq and invalidates cached view key.
+        let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
+        for i in 0..30 {
+            runtime.test_process_pty_bytes(format!("line {i}\r\n").as_bytes());
+        }
+        server.render_and_stream();
+        let _ = render_rx.try_recv();
+        let before_scroll = server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .expect("before scroll key");
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .scroll_up(2);
+        server.render_and_stream();
+        let after_scroll = server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .expect("after scroll key");
+        assert_ne!(after_scroll.view_seq, before_scroll.view_seq);
+        let _ = render_rx.try_recv();
+
+        // Explicit repaint veto clears cached key and forces a frame.
+        server.clients.get_mut(&41).unwrap().request_repaint();
+        assert!(server.clients.get(&41).unwrap().last_direct_view_key.is_none());
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        assert!(server.clients.get(&41).unwrap().last_direct_view_key.is_some());
+
+        // Geometry change invalidates view key and emits a fresh frame.
+        assert!(server.handle_server_event(ServerEvent::ClientResize {
+            client_id: 41,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+        }));
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        let after_resize = server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .expect("after resize key");
+        assert_eq!((after_resize.cols, after_resize.rows), (100, 30));
+
+        // Runtime respawn (new generation with content_seq == 0) invalidates view key.
+        let new_runtime =
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(100, 30, b"fresh shell");
+        server
+            .app
+            .terminal_runtimes
+            .insert(terminal_id.clone(), new_runtime);
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        let after_respawn = server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .expect("after respawn key");
+        assert_ne!(
+            after_respawn.runtime_generation,
+            after_resize.runtime_generation
+        );
+    });
+}
+
+#[test]
+fn direct_terminal_dropped_send_recovers_instead_of_sticking_stale() {
+    with_terminal_session_test_server(|server, terminal_id, target, _| {
+        let (writer, _control_rx, render_rx) = test_client_writer();
+        assert!(!server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 42,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            writer,
+        }));
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 42,
+                target,
+                takeover: false,
+            })
+        );
+
+        // Fill the sync_channel(1) render slot with the first frame and do NOT drain it.
+        server.render_and_stream();
+        assert!(server.clients.get(&42).unwrap().last_direct_view_key.is_some());
+
+        // Write new content and render while the channel is full -> TrySendError::Full.
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"update while full");
+        server.render_and_stream();
+        let client = server.clients.get(&42).unwrap();
+        assert_eq!(client.deferred_render(), DeferredRender::Full);
+        assert!(client.last_direct_view_key.is_none());
+
+        // Drain the old frame and re-render -> deferred update is delivered and key commits.
+        assert!(render_rx.try_recv().is_ok());
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        let client = server.clients.get(&42).unwrap();
+        assert_eq!(client.deferred_render(), DeferredRender::None);
+        assert!(client.last_direct_view_key.is_some());
+    });
+}
+
+#[test]
+fn retained_surface_serves_shells_even_with_direct_attach_connected() {
+    with_terminal_session_test_server(|server, terminal_id, target, _| {
+        server.app.state.active = Some(0);
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let (shell_writer, _shell_ctrl, shell_render_rx) = test_client_writer();
+        assert!(
+            server.handle_server_event(ServerEvent::ClientShellConnected {
+                surface_reuse: false,
+                surface_delta: false,
+                surface_scroll: false,
+                client_id: 50,
+                surface_cols: 80,
+                surface_rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                pixel_mouse: false,
+                direct_graphics: false,
+                endpoint_keybindings: false,
+                surface_active: true,
+                mouse_capture: false,
+                writer: shell_writer,
+            })
+        );
+        let (attach_writer, _attach_ctrl, attach_render_rx) = test_client_writer();
+        assert!(!server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 51,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            writer: attach_writer,
+        }));
+        assert!(
+            server.handle_server_event(ServerEvent::ClientObserveTerminal {
+                client_id: 51,
+                target,
+            })
+        );
+
+        // Establish initial baselines for both shell and observer.
+        server.render_and_stream();
+        assert!(matches!(
+            read_server_message(shell_render_rx.try_recv().expect("initial shell surface")),
+            ServerMessage::PaneSurface(surface) if surface.panes.len() == 1
+        ));
+        assert!(attach_render_rx.try_recv().is_ok());
+
+        // Write PTY output and run retained surface pass.
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"incremental update");
+        let sources = HashSet::from([pane_id]);
+        match server.render_retained_pane_surface_and_stream_outcome(&sources) {
+            retained_surface::RetainedSurfaceOutcome::ServedShells(served) => {
+                assert!(served.contains(&50));
+                assert!(!served.contains(&51));
+                // Shell received its incremental patch already.
+                assert!(matches!(
+                    read_server_message(
+                        shell_render_rx
+                            .try_recv()
+                            .expect("incremental patch for shell")
+                    ),
+                    ServerMessage::PaneSurfacePatch(_)
+                ));
+                // Filtered full render serves only the non-shell observer and does not re-send shell.
+                server.render_and_stream_filtered(Some(&sources), Some(&served));
+                assert!(shell_render_rx.try_recv().is_err());
+                assert!(attach_render_rx.try_recv().is_ok());
+            }
+            other => panic!(
+                "expected ServedShells with mixed shell+observer clients, got {}",
+                match other {
+                    retained_surface::RetainedSurfaceOutcome::Complete => "Complete",
+                    retained_surface::RetainedSurfaceOutcome::Fallback => "Fallback",
+                    retained_surface::RetainedSurfaceOutcome::ServedShells(_) => "ServedShells",
+                }
+            ),
+        }
+    });
+}
+
+#[test]
+fn full_render_skips_shell_client_when_pty_sources_are_off_surface() {
+    with_terminal_session_test_server(|server, _terminal_id, _target, _| {
+        server.app.state.active = Some(0);
+        let second_workspace = crate::workspace::Workspace::test_new("other");
+        let off_surface_pane = second_workspace.tabs[0].root_pane;
+        let off_surface_tid = second_workspace
+            .terminal_id(off_surface_pane)
+            .expect("second terminal id")
+            .clone();
+        server.app.state.workspaces.push(second_workspace);
+        server.app.state.ensure_test_terminals();
+        server.app.terminal_runtimes.insert(
+            off_surface_tid.clone(),
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+
+        let (_ctrl, shell_render_rx) = connect_test_shell(server, 60, 80, 24);
+        server.render_and_stream();
+        assert!(shell_render_rx.try_recv().is_ok());
+
+        // Dirty an off-surface pane and invoke pty-only filtered render -> shell is skipped.
+        server
+            .app
+            .terminal_runtimes
+            .get(&off_surface_tid)
+            .unwrap()
+            .test_process_pty_bytes(b"background noise");
+        let off_sources = HashSet::from([off_surface_pane]);
+        server.render_and_stream_filtered(Some(&off_sources), None);
+        assert!(shell_render_rx.try_recv().is_err());
+
+        // Dirty the on-surface pane -> shell renders.
+        let on_surface_pane = server.app.state.workspaces[0].tabs[0].root_pane;
+        let on_surface_tid = server.app.state.workspaces[0]
+            .terminal_id(on_surface_pane)
+            .unwrap()
+            .clone();
+        server
+            .app
+            .terminal_runtimes
+            .get(&on_surface_tid)
+            .unwrap()
+            .test_process_pty_bytes(b"visible output");
+        let on_sources = HashSet::from([on_surface_pane]);
+        server.render_and_stream_filtered(Some(&on_sources), None);
+        assert!(shell_render_rx.try_recv().is_ok());
+    });
+}

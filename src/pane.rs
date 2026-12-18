@@ -1497,8 +1497,15 @@ async fn run_terminal_compression_task(
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
+static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_runtime_generation() -> u64 {
+    NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct PaneRuntime {
     pane_id: PaneId,
+    runtime_generation: u64,
     terminal: Arc<PaneTerminal>,
     io: PaneRuntimeIo,
     current_size: Cell<(u16, u16, u32, u32)>,
@@ -1509,6 +1516,7 @@ pub struct PaneRuntime {
     child_wait_completed: Option<Arc<AtomicBool>>,
     kitty_keyboard_flags: Arc<AtomicU16>,
     content_seq: Arc<AtomicU64>,
+    view_seq: Arc<AtomicU64>,
     content_write_lock: Arc<Mutex<()>>,
     detection_content_seq: Arc<AtomicU64>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
@@ -2326,6 +2334,7 @@ impl PaneRuntime {
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
         self.terminal.apply_host_terminal_theme(theme);
+        self.view_seq.fetch_add(1, Ordering::Release);
     }
 
     pub fn apply_host_terminal_appearance(
@@ -2334,6 +2343,7 @@ impl PaneRuntime {
     ) {
         self.io
             .write_terminal_response(|| self.terminal.apply_host_terminal_appearance(appearance));
+        self.view_seq.fetch_add(1, Ordering::Release);
     }
 
     // Runtime construction threads PTY geometry, host context, launch policy, and render hooks.
@@ -2561,6 +2571,7 @@ impl PaneRuntime {
         let cwd_process_exited = Arc::new(AtomicBool::new(false));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let content_seq = Arc::new(AtomicU64::new(0));
+        let view_seq = Arc::new(AtomicU64::new(0));
         let content_write_lock = Arc::new(Mutex::new(()));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
 
@@ -2660,6 +2671,7 @@ impl PaneRuntime {
 
         Ok(Self {
             pane_id,
+            runtime_generation: next_runtime_generation(),
             terminal,
             io,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
@@ -2670,6 +2682,7 @@ impl PaneRuntime {
             child_wait_completed: None,
             kitty_keyboard_flags,
             content_seq,
+            view_seq,
             content_write_lock,
             detection_content_seq,
             full_lifecycle_authority_active,
@@ -2731,6 +2744,7 @@ impl PaneRuntime {
         let reported_cwd = Arc::new(Mutex::new(None));
         let child_wait_completed = Arc::new(AtomicBool::new(false));
         let content_seq = Arc::new(AtomicU64::new(0));
+        let view_seq = Arc::new(AtomicU64::new(0));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
@@ -2856,6 +2870,7 @@ impl PaneRuntime {
             let terminal = terminal.clone();
             let state_events = events.clone();
             let text_content_seq = content_seq.clone();
+            let view_seq_for_task = view_seq.clone();
             let detection_content_seq = detection_content_seq.clone();
             let full_lifecycle_authority_active_for_task = full_lifecycle_authority_active.clone();
             let self_reported_agent_active_for_task = self_reported_agent_active.clone();
@@ -3127,6 +3142,7 @@ impl PaneRuntime {
                     // Keep the terminal restore side effect separate from render notification state.
                     #[allow(clippy::collapsible_if)]
                     if pid > 0 && terminal.maybe_restore_host_terminal_theme(pane_id, pid) {
+                        view_seq_for_task.fetch_add(1, Ordering::Release);
                         if render_dirty.request_pty(pane_id) {
                             render_notify.notify_one();
                         }
@@ -3273,6 +3289,7 @@ impl PaneRuntime {
 
         Ok(Self {
             pane_id,
+            runtime_generation: next_runtime_generation(),
             terminal,
             io,
             current_size: Cell::new((rows, cols, 0, 0)),
@@ -3283,6 +3300,7 @@ impl PaneRuntime {
             child_wait_completed: Some(child_wait_completed),
             kitty_keyboard_flags,
             content_seq,
+            view_seq,
             content_write_lock,
             detection_content_seq,
             full_lifecycle_authority_active,
@@ -3337,6 +3355,14 @@ impl PaneRuntime {
         self.content_seq.load(Ordering::Acquire)
     }
 
+    pub(crate) fn runtime_generation(&self) -> u64 {
+        self.runtime_generation
+    }
+
+    pub(crate) fn view_seq(&self) -> u64 {
+        self.view_seq.load(Ordering::Acquire)
+    }
+
     /// Resize if the dimensions actually changed.
     pub fn resize(&self, rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) {
         let rows = rows.max(MIN_PANE_ROWS);
@@ -3377,12 +3403,14 @@ impl PaneRuntime {
     /// Scroll up by N lines (into scrollback history).
     pub fn scroll_up(&self, lines: usize) {
         self.terminal.scroll_up(lines);
+        self.view_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
     }
 
     /// Scroll down by N lines (toward live output).
     pub fn scroll_down(&self, lines: usize) {
         self.terminal.scroll_down(lines);
+        self.view_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
     }
 
@@ -3403,12 +3431,14 @@ impl PaneRuntime {
     /// Reset scroll to live view (offset = 0).
     pub fn scroll_reset(&self) {
         self.terminal.scroll_reset();
+        self.view_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
     }
 
     /// Set scrollback offset measured from the live bottom of the terminal.
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
         self.terminal.set_scroll_offset_from_bottom(lines);
+        self.view_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
     }
 
@@ -4063,6 +4093,7 @@ impl PaneRuntime {
         (
             Self {
                 pane_id,
+                runtime_generation: next_runtime_generation(),
                 terminal,
                 io: PaneRuntimeIo::TestChannel {
                     sender: tx,
@@ -4076,6 +4107,7 @@ impl PaneRuntime {
                 child_wait_completed: None,
                 kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
                 content_seq: Arc::new(AtomicU64::new(0)),
+                view_seq: Arc::new(AtomicU64::new(0)),
                 content_write_lock: Arc::new(Mutex::new(())),
                 detection_content_seq: Arc::new(AtomicU64::new(0)),
                 full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
@@ -5418,6 +5450,7 @@ mod tests {
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),
             pane_id,
+            runtime_generation: next_runtime_generation(),
             terminal,
             io: PaneRuntimeIo::TestChannel {
                 sender: tx,
@@ -5429,6 +5462,7 @@ mod tests {
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
+            view_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
@@ -5458,6 +5492,7 @@ mod tests {
             cwd_process_exited: Arc::new(AtomicBool::new(false)),
             persistence_cwd: Mutex::new(None),
             pane_id,
+            runtime_generation: next_runtime_generation(),
             terminal,
             io: PaneRuntimeIo::TestChannel {
                 sender: tx,
@@ -5469,6 +5504,7 @@ mod tests {
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
+            view_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),

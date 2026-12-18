@@ -90,6 +90,19 @@ impl ClientRenderState {
         )
     }
 
+    pub(crate) fn needs_repaint(&self) -> bool {
+        match self {
+            Self::Semantic {
+                last_surface,
+                recompute_pending,
+                ..
+            } => last_surface.is_none() || *recompute_pending,
+            Self::TerminalAnsi {
+                repaint_pending, ..
+            } => *repaint_pending,
+        }
+    }
+
     pub(crate) fn reset_baseline(&mut self) {
         match self {
             Self::Semantic { last_surface, .. } => *last_surface = None,

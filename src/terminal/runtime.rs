@@ -601,6 +601,14 @@ impl TerminalRuntime {
     pub(crate) fn content_seq(&self) -> u64 {
         self.0.content_seq()
     }
+
+    pub(crate) fn runtime_generation(&self) -> u64 {
+        self.0.runtime_generation()
+    }
+
+    pub(crate) fn view_seq(&self) -> u64 {
+        self.0.view_seq()
+    }
 }
 
 #[cfg(test)]

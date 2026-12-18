@@ -412,46 +412,74 @@ impl HeadlessServer {
             .map(|(_, pane)| &pane.attached_terminal_id)
     }
 
+    fn shell_surface_contains_pane(
+        &self,
+        client_id: u64,
+        pane_id: crate::layout::PaneId,
+    ) -> bool {
+        let Some(client) = self.clients.get(&client_id) else {
+            return false;
+        };
+        if !client.is_active_shell_client() || client.writer.is_none() {
+            return false;
+        }
+        if self
+            .app
+            .state
+            .popup_pane
+            .as_ref()
+            .is_some_and(|popup| popup.pane_id == pane_id)
+        {
+            return self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
+        }
+        let Some(target) = self.shell_target_for_client(client_id) else {
+            return false;
+        };
+        let Some(tab) = self
+            .app
+            .state
+            .workspaces
+            .get(target.workspace_index)
+            .and_then(|workspace| workspace.tabs.get(target.tab_index))
+        else {
+            return false;
+        };
+        tab.panes.contains_key(&pane_id) && (!tab.zoomed || tab.layout.focused() == pane_id)
+    }
+
     fn any_shell_surface_contains_pane(&self, pane_id: crate::layout::PaneId) -> bool {
-        self.clients.iter().any(|(&client_id, client)| {
-            if !client.is_active_shell_client() || client.writer.is_none() {
-                return false;
-            }
-            if self
-                .app
-                .state
-                .popup_pane
-                .as_ref()
-                .is_some_and(|popup| popup.pane_id == pane_id)
-            {
-                return self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
-            }
-            let Some(target) = self.shell_target_for_client(client_id) else {
-                return false;
-            };
-            let Some(tab) = self
-                .app
-                .state
-                .workspaces
-                .get(target.workspace_index)
-                .and_then(|workspace| workspace.tabs.get(target.tab_index))
-            else {
-                return false;
-            };
-            tab.panes.contains_key(&pane_id) && (!tab.zoomed || tab.layout.focused() == pane_id)
-        })
+        self.clients
+            .keys()
+            .any(|&client_id| self.shell_surface_contains_pane(client_id, pane_id))
     }
 
     pub(super) fn render_and_stream(&mut self) {
-        self.render_and_stream_with_graphics_limit(MAX_GRAPHICS_FRAME_SIZE);
+        self.render_and_stream_with_graphics_limit(MAX_GRAPHICS_FRAME_SIZE, None, None);
+    }
+
+    pub(super) fn render_and_stream_filtered(
+        &mut self,
+        pty_only_sources: Option<&HashSet<crate::layout::PaneId>>,
+        skip_clients: Option<&HashSet<u64>>,
+    ) {
+        self.render_and_stream_with_graphics_limit(
+            MAX_GRAPHICS_FRAME_SIZE,
+            pty_only_sources,
+            skip_clients,
+        );
     }
 
     #[cfg(all(test, unix))]
     pub(super) fn render_and_stream_with_test_graphics_limit(&mut self, max: usize) {
-        self.render_and_stream_with_graphics_limit(max);
+        self.render_and_stream_with_graphics_limit(max, None, None);
     }
 
-    fn render_and_stream_with_graphics_limit(&mut self, graphics_frame_limit: usize) {
+    fn render_and_stream_with_graphics_limit(
+        &mut self,
+        graphics_frame_limit: usize,
+        pty_only_sources: Option<&HashSet<crate::layout::PaneId>>,
+        skip_clients: Option<&HashSet<u64>>,
+    ) {
         let full_started = crate::render_prof::timer();
         let render_targets = render_targets(&self.clients, self.foreground_client_id);
 
@@ -559,6 +587,9 @@ impl HeadlessServer {
 
         let mut broken_clients: Vec<u64> = Vec::new();
         for (client_id, (cols, rows), cell_size, _is_foreground, mode) in render_targets {
+            if skip_clients.is_some_and(|served| served.contains(&client_id)) {
+                continue;
+            }
             #[cfg(unix)]
             if matches!(mode, ClientConnectionMode::TerminalObserve { .. })
                 && self
@@ -567,6 +598,23 @@ impl HeadlessServer {
                     .is_some_and(|client| client.deferred_render() != DeferredRender::None)
             {
                 // The writer-drained event schedules recovery, even if pane output stops.
+                continue;
+            }
+            if matches!(mode, ClientConnectionMode::ClientShell)
+                && !self.app.full_redraw_pending
+                && pty_only_sources.is_some_and(|sources| {
+                    self.clients.get(&client_id).is_some_and(|client| {
+                        client.shell_surface_active
+                            && client.shell_snapshot.is_some()
+                            && client.deferred_render() == DeferredRender::None
+                            && !client.render_state.needs_repaint()
+                    }) && !sources
+                        .iter()
+                        .copied()
+                        .any(|pane_id| self.shell_surface_contains_pane(client_id, pane_id))
+                })
+            {
+                crate::render_prof::event("full_render.skip_off_surface_shell");
                 continue;
             }
             let area = Rect::new(0, 0, cols, rows);
@@ -735,6 +783,7 @@ impl HeadlessServer {
                 }
             }
             let mut surface_parts = None;
+            let mut direct_view_key_to_commit: Option<DirectTerminalViewKey> = None;
             let frame = match mode {
                 ClientConnectionMode::ClientShell => {
                     let crate::server::client_shell::RenderedPaneSurface {
@@ -774,8 +823,26 @@ impl HeadlessServer {
                     let (synchronized, epoch) = runtime.synchronized_output_state();
                     if synchronized {
                         if let Some(client) = self.clients.get_mut(&client_id) {
-                            client.render_state.request_recompute();
+                            client.request_recompute();
                         }
+                        continue;
+                    }
+                    let view_key_before = DirectTerminalViewKey {
+                        runtime_generation: runtime.runtime_generation(),
+                        content_seq: runtime.content_seq(),
+                        view_seq: runtime.view_seq(),
+                        cols,
+                        rows,
+                    };
+                    let can_skip_unchanged = !self.app.full_redraw_pending
+                        && view_key_before.content_seq.is_multiple_of(2)
+                        && self.clients.get(&client_id).is_some_and(|client| {
+                            client.deferred_render() == DeferredRender::None
+                                && !client.render_state.needs_repaint()
+                                && client.last_direct_view_key == Some(view_key_before)
+                        });
+                    if can_skip_unchanged {
+                        crate::render_prof::event("full_render.skip_unchanged_direct");
                         continue;
                     }
                     let render_started = crate::render_prof::timer();
@@ -794,12 +861,18 @@ impl HeadlessServer {
                     let (synchronized, after_epoch) = runtime.synchronized_output_state();
                     if synchronized || after_epoch != epoch {
                         if let Some(client) = self.clients.get_mut(&client_id) {
-                            client.render_state.request_recompute();
+                            client.request_recompute();
                         }
                         if !synchronized {
                             self.app.render_dirty.request_generic();
                         }
                         continue;
+                    }
+                    if view_key_before.content_seq.is_multiple_of(2)
+                        && runtime.content_seq() == view_key_before.content_seq
+                        && runtime.view_seq() == view_key_before.view_seq
+                    {
+                        direct_view_key_to_commit = Some(view_key_before);
                     }
                     let frame_started = crate::render_prof::timer();
                     let frame = FrameData::from_ratatui_buffer_with_hyperlinks(
@@ -861,6 +934,9 @@ impl HeadlessServer {
                     client.render_state.prepare_frame(frame)
                 };
             let Some(mut prepared) = prepared else {
+                if let Some(key) = direct_view_key_to_commit {
+                    client.last_direct_view_key = Some(key);
+                }
                 client.clear_deferred_render();
                 crate::render_prof::event("full_render.skip_identical");
                 continue;
@@ -981,6 +1057,9 @@ impl HeadlessServer {
                     if shell_graphics_pending || shell_assets_deferred {
                         client.defer_full_render();
                     } else {
+                        if let Some(key) = direct_view_key_to_commit {
+                            client.last_direct_view_key = Some(key);
+                        }
                         client.clear_deferred_render();
                     }
                     crate::render_prof::event("full_render.sent");

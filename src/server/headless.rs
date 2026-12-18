@@ -57,7 +57,7 @@ use crate::server::client_shell::{
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
     latest_shell_client, render_targets, terminal_stream_client_ids, ClientConnection,
-    ClientConnectionMode, ClientShellInputTarget, DeferredRender,
+    ClientConnectionMode, ClientShellInputTarget, DeferredRender, DirectTerminalViewKey,
 };
 use crate::server::keybindings::{app_keybindings, apply_keybindings};
 use crate::server::notifications::{
@@ -581,17 +581,30 @@ impl HeadlessServer {
                     needs_render = false;
                     continue;
                 }
-                let hidden_only = pty_dirty
-                    && !needs_full_render
-                    && !needs_graphics_render
-                    && !self.pty_sources_visible_to_any_render_target(&render_request.pty_sources);
+                let pty_only_sources = (pty_dirty && !needs_full_render && !needs_graphics_render)
+                    .then_some(&render_request.pty_sources);
+                let hidden_only = pty_only_sources.is_some_and(|sources| {
+                    !self.pty_sources_visible_to_any_render_target(sources)
+                });
                 if hidden_only {
                     crate::render_prof::event("render.skipped.hidden_sources");
-                } else if !needs_full_render
-                    && !needs_graphics_render
-                    && self.render_retained_pane_surface_and_stream(&render_request.pty_sources)
-                {
-                    crate::render_prof::event("retained_surface.invoke");
+                } else if !needs_full_render && !needs_graphics_render {
+                    match self
+                        .render_retained_pane_surface_and_stream_outcome(&render_request.pty_sources)
+                    {
+                        retained_surface::RetainedSurfaceOutcome::Complete => {
+                            crate::render_prof::event("retained_surface.invoke");
+                        }
+                        retained_surface::RetainedSurfaceOutcome::ServedShells(served) => {
+                            crate::render_prof::event("retained_surface.invoke");
+                            crate::render_prof::event("full_render.invoke");
+                            self.render_and_stream_filtered(pty_only_sources, Some(&served));
+                        }
+                        retained_surface::RetainedSurfaceOutcome::Fallback => {
+                            crate::render_prof::event("full_render.invoke");
+                            self.render_and_stream_filtered(pty_only_sources, None);
+                        }
+                    }
                 } else {
                     crate::render_prof::event("full_render.invoke");
                     self.render_and_stream();
@@ -1316,6 +1329,7 @@ impl HeadlessServer {
             terminal_id: terminal_id.clone(),
         };
         client.render_state.reset_baseline();
+        client.last_direct_view_key = None;
         client.last_activity = stamp;
         let was_foreground = self.foreground_client_id == Some(client_id);
         if was_foreground {
@@ -1818,6 +1832,7 @@ impl HeadlessServer {
             terminal_id: terminal_id.clone(),
         };
         client.render_state.reset_baseline();
+        client.last_direct_view_key = None;
         client.last_activity = stamp;
         let was_foreground = self.foreground_client_id == Some(client_id);
         if was_foreground {
@@ -2190,6 +2205,7 @@ impl HeadlessServer {
                     cell_size,
                     pixel_mouse: client_pixel_mouse,
                     render_state,
+                    last_direct_view_key,
                     ..
                 }) = self.clients.get_mut(&client_id)
                 {
@@ -2197,6 +2213,7 @@ impl HeadlessServer {
                     *cell_size = observed;
                     *client_pixel_mouse = pixel_mouse;
                     render_state.request_repaint();
+                    *last_direct_view_key = None;
                     Some((terminal_id.clone(), *cell_size))
                 } else {
                     None
@@ -2215,6 +2232,7 @@ impl HeadlessServer {
                     cell_size,
                     pixel_mouse: client_pixel_mouse,
                     render_state,
+                    last_direct_view_key,
                     ..
                 }) = self.clients.get_mut(&client_id)
                 {
@@ -2222,6 +2240,7 @@ impl HeadlessServer {
                     *cell_size = observed;
                     *client_pixel_mouse = pixel_mouse;
                     render_state.request_repaint();
+                    *last_direct_view_key = None;
                     return true;
                 }
                 false
