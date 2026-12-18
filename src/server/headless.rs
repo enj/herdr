@@ -583,15 +583,14 @@ impl HeadlessServer {
                 }
                 let pty_only_sources = (pty_dirty && !needs_full_render && !needs_graphics_render)
                     .then_some(&render_request.pty_sources);
-                let hidden_only = pty_only_sources.is_some_and(|sources| {
-                    !self.pty_sources_visible_to_any_render_target(sources)
-                });
+                let hidden_only = pty_only_sources
+                    .is_some_and(|sources| !self.pty_sources_visible_to_any_render_target(sources));
                 if hidden_only {
                     crate::render_prof::event("render.skipped.hidden_sources");
                 } else if !needs_full_render && !needs_graphics_render {
-                    match self
-                        .render_retained_pane_surface_and_stream_outcome(&render_request.pty_sources)
-                    {
+                    match self.render_retained_pane_surface_and_stream_outcome(
+                        &render_request.pty_sources,
+                    ) {
                         retained_surface::RetainedSurfaceOutcome::Complete => {
                             crate::render_prof::event("retained_surface.invoke");
                         }

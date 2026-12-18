@@ -423,6 +423,10 @@ impl TerminalRuntime {
         self.0.render(frame, area, show_cursor);
     }
 
+    pub(crate) fn render_preserving_dirty(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        self.0.render_preserving_dirty(frame, area, show_cursor);
+    }
+
     pub(crate) fn collect_dirty_patch_snapshot(
         &self,
         area_width: u16,
@@ -667,6 +671,16 @@ impl TerminalRuntime {
 
     pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) {
         self.0.test_process_pty_bytes(bytes);
+    }
+
+    pub(crate) fn test_trigger_delayed_repaint(
+        &self,
+        pane_id: PaneId,
+        render_dirty: &crate::render_signal::RenderSignal,
+        render_notify: &tokio::sync::Notify,
+    ) {
+        self.0
+            .test_trigger_delayed_repaint(pane_id, render_dirty, render_notify);
     }
 
     pub(crate) fn test_with_scrollback_bytes(

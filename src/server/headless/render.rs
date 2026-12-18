@@ -412,11 +412,7 @@ impl HeadlessServer {
             .map(|(_, pane)| &pane.attached_terminal_id)
     }
 
-    fn shell_surface_contains_pane(
-        &self,
-        client_id: u64,
-        pane_id: crate::layout::PaneId,
-    ) -> bool {
+    fn shell_surface_contains_pane(&self, client_id: u64, pane_id: crate::layout::PaneId) -> bool {
         let Some(client) = self.clients.get(&client_id) else {
             return false;
         };
@@ -847,7 +843,9 @@ impl HeadlessServer {
                     }
                     let render_started = crate::render_prof::timer();
                     let (buffer, cursor) =
-                        crate::server::render_stream::render_terminal_virtual(runtime, area);
+                        crate::server::render_stream::render_terminal_virtual_preserving_dirty(
+                            runtime, area,
+                        );
                     crate::render_prof::duration_since(
                         "full_render.render_terminal_virtual",
                         render_started,

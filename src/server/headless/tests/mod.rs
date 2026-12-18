@@ -8421,10 +8421,20 @@ fn direct_terminal_view_key_skips_unchanged_and_invalidates_on_changes() {
 
         // Explicit repaint veto clears cached key and forces a frame.
         server.clients.get_mut(&41).unwrap().request_repaint();
-        assert!(server.clients.get(&41).unwrap().last_direct_view_key.is_none());
+        assert!(server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .is_none());
         server.render_and_stream();
         assert!(render_rx.try_recv().is_ok());
-        assert!(server.clients.get(&41).unwrap().last_direct_view_key.is_some());
+        assert!(server
+            .clients
+            .get(&41)
+            .unwrap()
+            .last_direct_view_key
+            .is_some());
 
         // Geometry change invalidates view key and emits a fresh frame.
         assert!(server.handle_server_event(ServerEvent::ClientResize {
@@ -8490,7 +8500,12 @@ fn direct_terminal_dropped_send_recovers_instead_of_sticking_stale() {
 
         // Fill the sync_channel(1) render slot with the first frame and do NOT drain it.
         server.render_and_stream();
-        assert!(server.clients.get(&42).unwrap().last_direct_view_key.is_some());
+        assert!(server
+            .clients
+            .get(&42)
+            .unwrap()
+            .last_direct_view_key
+            .is_some());
 
         // Write new content and render while the channel is full -> TrySendError::Full.
         server
@@ -8648,5 +8663,160 @@ fn full_render_skips_shell_client_when_pty_sources_are_off_surface() {
         let on_sources = HashSet::from([on_surface_pane]);
         server.render_and_stream_filtered(Some(&on_sources), None);
         assert!(shell_render_rx.try_recv().is_ok());
+    });
+}
+
+#[test]
+fn direct_render_preserves_dirty_rows_written_between_retained_and_direct_passes() {
+    with_terminal_session_test_server(|server, terminal_id, target, _| {
+        server.app.state.active = Some(0);
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let (shell_writer, _shell_ctrl, shell_render_rx) = test_client_writer();
+        assert!(
+            server.handle_server_event(ServerEvent::ClientShellConnected {
+                surface_reuse: false,
+                surface_delta: false,
+                surface_scroll: false,
+                client_id: 70,
+                surface_cols: 80,
+                surface_rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                pixel_mouse: false,
+                direct_graphics: false,
+                endpoint_keybindings: false,
+                surface_active: true,
+                mouse_capture: false,
+                writer: shell_writer,
+            })
+        );
+        let (attach_writer, _attach_ctrl, attach_render_rx) = test_client_writer();
+        assert!(!server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 71,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            writer: attach_writer,
+        }));
+        assert!(
+            server.handle_server_event(ServerEvent::ClientObserveTerminal {
+                client_id: 71,
+                target,
+            })
+        );
+
+        // Initial baseline for both shell and direct observer.
+        server.render_and_stream();
+        assert!(shell_render_rx.try_recv().is_ok());
+        assert!(attach_render_rx.try_recv().is_ok());
+
+        // First write -> retained pass serves the shell.
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"first");
+        let sources = HashSet::from([pane_id]);
+        let served = match server.render_retained_pane_surface_and_stream_outcome(&sources) {
+            retained_surface::RetainedSurfaceOutcome::ServedShells(served) => served,
+            _ => panic!("expected ServedShells"),
+        };
+        assert!(shell_render_rx.try_recv().is_ok());
+
+        // Second write arrives between the retained shell pass and the direct-client pass.
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"\r\nbetween-passes");
+
+        // Direct pass renders the observer without clearing Ghostty's dirty rows.
+        server.render_and_stream_filtered(Some(&sources), Some(&served));
+        assert!(shell_render_rx.try_recv().is_err());
+        assert!(attach_render_rx.try_recv().is_ok());
+
+        // Next retained pass must still see the dirty row written between passes and send it to shell.
+        let _ = server.render_retained_pane_surface_and_stream_outcome(&sources);
+        let msg = read_server_message(
+            shell_render_rx
+                .try_recv()
+                .expect("shell must receive rows written between retained and direct passes"),
+        );
+        match msg {
+            ServerMessage::PaneSurfacePatch(patch) => {
+                let text: String = patch
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.cells.iter().map(|cell| cell.symbol.as_str()))
+                    .collect();
+                assert!(
+                    text.contains("between-passes"),
+                    "expected retained patch to include between-passes text, got {text:?}"
+                );
+            }
+            other => panic!("expected PaneSurfacePatch, got {other:?}"),
+        }
+    });
+}
+
+#[test]
+fn delayed_pty_repaint_invalidates_direct_terminal_view_key() {
+    with_terminal_session_test_server(|server, terminal_id, target, _| {
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let (writer, _ctrl, render_rx) = test_client_writer();
+        assert!(!server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 72,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            writer,
+        }));
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 72,
+                target,
+                takeover: false,
+            })
+        );
+
+        server.render_and_stream();
+        assert!(render_rx.try_recv().is_ok());
+        let key_before = server
+            .clients
+            .get(&72)
+            .unwrap()
+            .last_direct_view_key
+            .expect("cached key after initial render");
+
+        // Trigger the delayed PTY repaint helper (as fired after cursor-settle delay when output stops).
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_trigger_delayed_repaint(
+                pane_id,
+                &server.app.render_dirty,
+                &server.app.render_notify,
+            );
+        let request = server.app.render_dirty.take();
+        assert!(request.pty_sources.contains(&pane_id));
+
+        // Direct-client render must NOT skip: view_seq advanced, so it re-renders and commits the new key.
+        server.render_and_stream_filtered(Some(&request.pty_sources), None);
+        let key_after = server
+            .clients
+            .get(&72)
+            .unwrap()
+            .last_direct_view_key
+            .expect("cached key after delayed repaint");
+        assert_eq!(key_after.content_seq, key_before.content_seq);
+        assert_eq!(key_after.view_seq, key_before.view_seq + 1);
     });
 }

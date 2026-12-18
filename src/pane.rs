@@ -97,6 +97,18 @@ where
     })
 }
 
+fn request_delayed_pty_repaint(
+    pane_id: PaneId,
+    view_seq: &AtomicU64,
+    render_dirty: &RenderSignal,
+    render_notify: &Notify,
+) {
+    view_seq.fetch_add(1, Ordering::Release);
+    if render_dirty.request_pty(pane_id) {
+        render_notify.notify_one();
+    }
+}
+
 fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
     // Each pane is rendered by herdr's own terminal layer, not the outer terminal
     // that launched the app. Advertising the inherited TERM leaks the host terminal
@@ -2581,6 +2593,7 @@ impl PaneRuntime {
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let content_seq = content_seq.clone();
+            let view_seq = view_seq.clone();
             let content_write_lock = content_write_lock.clone();
             let detection_content_seq = detection_content_seq.clone();
             let child_pid = child_pid.clone();
@@ -2612,11 +2625,15 @@ impl PaneRuntime {
                 if let Some(delay) = result.render_delay {
                     let render_notify = render_notify.clone();
                     let render_dirty = render_dirty.clone();
+                    let view_seq = view_seq.clone();
                     delay_rt.spawn(async move {
                         tokio::time::sleep(delay).await;
-                        if render_dirty.request_pty(pane_id) {
-                            render_notify.notify_one();
-                        }
+                        request_delayed_pty_repaint(
+                            pane_id,
+                            &view_seq,
+                            &render_dirty,
+                            &render_notify,
+                        );
                     });
                 }
                 if let Some(cwd) = result.reported_cwd.clone() {
@@ -2788,6 +2805,7 @@ impl PaneRuntime {
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let content_seq = content_seq.clone();
+            let view_seq = view_seq.clone();
             let content_write_lock = content_write_lock.clone();
             let detection_content_seq = detection_content_seq.clone();
             let child_pid = child_pid.clone();
@@ -2820,11 +2838,15 @@ impl PaneRuntime {
                 if let Some(delay) = result.render_delay {
                     let render_notify = render_notify.clone();
                     let render_dirty = render_dirty.clone();
+                    let view_seq = view_seq.clone();
                     rt.spawn(async move {
                         tokio::time::sleep(delay).await;
-                        if render_dirty.request_pty(pane_id) {
-                            render_notify.notify_one();
-                        }
+                        request_delayed_pty_repaint(
+                            pane_id,
+                            &view_seq,
+                            &render_dirty,
+                            &render_notify,
+                        );
                     });
                 }
                 if let Some(cwd) = result.reported_cwd.clone() {
@@ -3617,6 +3639,11 @@ impl PaneRuntime {
         self.terminal.render(frame, area, show_cursor);
     }
 
+    pub(crate) fn render_preserving_dirty(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        self.terminal
+            .render_preserving_dirty(frame, area, show_cursor);
+    }
+
     pub(crate) fn collect_dirty_patch_snapshot(
         &self,
         area_width: u16,
@@ -4059,6 +4086,15 @@ impl PaneRuntime {
         let _ = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
         self.content_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
+    }
+
+    pub(crate) fn test_trigger_delayed_repaint(
+        &self,
+        pane_id: PaneId,
+        render_dirty: &RenderSignal,
+        render_notify: &Notify,
+    ) {
+        request_delayed_pty_repaint(pane_id, &self.view_seq, render_dirty, render_notify);
     }
 
     pub(crate) fn test_with_scrollback_bytes(
